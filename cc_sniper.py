@@ -9,6 +9,7 @@ from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.errors import FloodWaitError
 
+# --- LOAD ENV ---
 load_dotenv()
 API_ID = int(os.getenv("API_ID", "0"))
 API_HASH = os.getenv("API_HASH", "")
@@ -16,25 +17,27 @@ STRING_SESSION = os.getenv("STRING_SESSION", "")
 BOT_NAME = os.getenv("BOT_NAME", "Sorano San")
 TXT_FILE = "approved_ccs.txt"
 
-# --- FIX FOR TELEGRAM ID VS USERNAME ---
 SOURCE_CHAT_RAW = os.getenv("SOURCE_CHAT", "0")
 DESTINATION_RAW = os.getenv("DESTINATION", "")
 
-# Convert to int if it's a numeric ID (starts with -100...)
+# Convert to int if it's a numeric ID
 SOURCE_CHAT = int(SOURCE_CHAT_RAW) if SOURCE_CHAT_RAW.lstrip("-").isdigit() else SOURCE_CHAT_RAW
 DESTINATION = int(DESTINATION_RAW) if DESTINATION_RAW.lstrip("-").isdigit() else DESTINATION_RAW
 
 if not API_ID or not API_HASH or not STRING_SESSION:
-    print("[!] Missing API credentials or StringSession")
+    print("[!] Missing API credentials or StringSession in .env")
     sys.exit(1)
 
-# --- FLASK KEEP-ALIVE ---
+# --- FLASK KEEP-ALIVE (For Render/UptimeRobot) ---
 app = Flask(__name__)
 @app.route('/')
 def health_check():
     return "Onyx Sniper is alive", 200
+
 def run_web_server():
-    app.run(host='0.0.0.0', port=int(os.environ.get('PORT', 10000)))
+    # Render assigns a PORT env var, default to 10000 if not found
+    port = int(os.environ.get('PORT', 10000))
+    app.run(host='0.0.0.0', port=port)
 
 # --- TELEGRAM CLIENT ---
 client = TelegramClient(
@@ -43,26 +46,78 @@ client = TelegramClient(
 )
 message_queue = asyncio.Queue()
 cc_cache = {}
-cc_pattern = re.compile(r'(\d{13,16}\|\d{2}\|\d{2,4}\|\d{3,4})')
 
+# --- SMART CC EXTRACTOR ---
+def extract_clean_cc(raw_text):
+    """Extracts Card, Exp, CVV and formats as CC|MM|YY|CVV"""
+    nums = re.findall(r'\d+', raw_text)
+    if not nums:
+        return raw_text
+        
+    cc = None
+    exp = None
+    cvv = None
+    
+    for i, n in enumerate(nums):
+        # Find the 13-16 digit card number
+        if 13 <= len(n) <= 16 and not cc:
+            cc = n
+            # Look ahead for Exp and CVV
+            if i + 1 < len(nums):
+                nxt = nums[i+1]
+                # Case: 0530 (4 digits)
+                if len(nxt) == 4:
+                    exp = nxt[:2] + "|" + nxt[2:]
+                    if i + 2 < len(nums) and len(nums[i+2]) in (3, 4):
+                        cvv = nums[i+2]
+                # Case: 01 2030 (2 digits, then 4 digits)
+                elif len(nxt) == 2:
+                    if i + 2 < len(nums):
+                        yr = nums[i+2]
+                        if len(yr) == 2:
+                            exp = nxt + "|" + yr
+                        elif len(yr) == 4:
+                            exp = nxt + "|" + yr[-2:] # Grab last 2 digits of year
+                        
+                        if i + 3 < len(nums) and len(nums[i+3]) in (3, 4):
+                            cvv = nums[i+3]
+                        elif i + 2 < len(nums) and len(nums[i+2]) in (3, 4):
+                            cvv = nums[i+2]
+            break # Stop after finding the first CC
+            
+    if cc and exp and cvv:
+        return f"{cc}|{exp}|{cvv}"
+    
+    # Fallback to regex if the above logic fails
+    match = re.search(r'(\d{13,16})\D+(\d{2,4})\D+(\d{3,4})', raw_text)
+    if match:
+        c, e, cv = match.groups()
+        if len(e) == 4: 
+            e = e[:2] + "|" + e[2:]
+        return f"{c}|{e}|{cv}"
+        
+    return raw_text
+
+# --- QUEUE WORKER ---
 async def queue_worker():
     while True:
         item = await message_queue.get()
         try:
             if item["type"] == "approved":
+                # Extract the clean CC
+                clean_cc = extract_clean_cc(item['full_cc'])
+                
                 final_text = (
-                    f"🔥 **FULL CC:**\n`{item['full_cc']}`\n\n"
+                    f"🔥 **FULL CC:**\n`{clean_cc}`\n\n"
                     f"✅ **CHECK COMPLETED:**\n{item['bot_text']}"
                 )
                 await client.send_message(DESTINATION, final_text, parse_mode='markdown')
                 print(f"[+] Sent APPROVED result to channel")
 
-                match = cc_pattern.search(item['full_cc'])
-                if match:
-                    clean_cc = match.group(1)
-                    with open(TXT_FILE, "a") as f:
-                        f.write(f"{clean_cc}\n")
-                    print(f"[+] Saved to txt: {clean_cc}")
+                # Save the clean CC to TXT
+                with open(TXT_FILE, "a") as f:
+                    f.write(f"{clean_cc}\n")
+                print(f"[+] Saved to txt: {clean_cc}")
             
             await asyncio.sleep(2.5) 
 
@@ -75,6 +130,7 @@ async def queue_worker():
         finally:
             message_queue.task_done()
 
+# --- MAIN BOT LOGIC ---
 async def main():
     print("[*] Starting Telegram client...")
     try:
@@ -92,7 +148,6 @@ async def main():
         source_entity = await client.get_entity(SOURCE_CHAT)
         print(f"[*] Locked onto SOURCE: {source_entity.title} ({source_entity.id})")
         
-        # Resolve destination to ensure it works before sniping
         dest_entity = await client.get_entity(DESTINATION)
         print(f"[*] Locked onto DESTINATION: {dest_entity.title} ({dest_entity.id})")
     except Exception as e:
@@ -130,5 +185,7 @@ async def main():
     await client.run_until_disconnected()
 
 if __name__ == "__main__":
+    # Start Flask in a background thread
     threading.Thread(target=run_web_server, daemon=True).start()
+    # Start the Sniper
     asyncio.run(main())
